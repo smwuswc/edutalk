@@ -1036,7 +1036,7 @@
       + '<h3>'+(isEdit?'강좌 정보 수정':'새 강좌 등록')+'</h3>'
       + '<div><label class="field-label">강의명 *</label><input id="cf-title" value="'+esc(c.title)+'" placeholder="예: 처음 만나는 파이썬"></div>'
       + '<div><label class="field-label">교수진 (쉼표로 여러 명 입력)</label><input id="cf-instructors" value="'+esc(cInstructors)+'" placeholder="예: 김수민, 이하늘"></div>'
-      + '<div><label class="field-label">카테고리</label><input id="cf-category" value="'+esc(c.category)+'" placeholder="예: 프로그래밍 기초"></div>'
+      + '<div><label class="field-label">카테고리</label><input id="cf-category" value="'+esc(c.category)+'" placeholder="예: AI 활용"></div>'
       + '<div><label class="field-label">등록일</label><input id="cf-registered" type="date" value="'+esc(c.registeredAt||'')+'"></div>'
       + '<div><label class="field-label">강의소개 (2~3줄)</label><textarea id="cf-desc" style="min-height:70px">'+esc(c.description)+'</textarea></div>'
       + '<div><label class="field-label">강의내용 (쉼표로 소주제 나열 → 목록으로 표시)</label><textarea id="cf-topics" style="min-height:70px" placeholder="예: 변수와 자료형, 조건문, 반복문, 함수">'+esc(cTopics)+'</textarea></div>'
