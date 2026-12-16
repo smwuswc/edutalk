@@ -197,7 +197,7 @@
   var db = null;
   var CFG = window.SITE_CONFIG || {};
   var auth = null;
-  var SITE_PLATFORMS = ['KOCW', 'SMMOOC', 'YouTube'];
+  var SITE_PLATFORMS = ['SMMOOC', 'YouTube', 'SWUNIV', 'KOCW'];   // SWUNIV = AI·SW 중심대학협의회 온라인 강좌
 
   var SURVEY_QUESTIONS = [
     { key:'content',    label:'강좌 내용이 유익하고 충실했다' },
@@ -309,6 +309,7 @@
     var email = String(user.email).toLowerCase();
     db.doc('admins/' + email).get().then(function(snap){
       state.isAdmin = !!snap.exists;
+      if(state.isAdmin) maybeRunPendingReset();
       if(!snap.exists && state.loginPending){
         alert('이 구글 계정(' + user.email + ')은 관리자로 등록되어 있지 않습니다.');
       }
@@ -457,7 +458,9 @@
 
   window.openAddCourse = function(){ state.modal = 'course-add'; render(); };
   window.openEditCourse = function(){ state.modal = 'course-edit'; render(); };
-  window.openImportCourses = function(){ state.modal = 'course-import'; state.importStatus = ''; render(); };
+  window.openImportCourses = function(){ state.modal = 'course-import'; state.importStatus = ''; state.importReset = false; state.importResetViews = false; render(); };
+  window.setImportReset = function(v){ state.importReset = !!v; if(!v) state.importResetViews = false; render(); };
+  window.setImportResetViews = function(v){ state.importResetViews = !!v; render(); };
 
   window.submitCourse = function(isEdit){
     var g = function(id){ return document.getElementById(id).value.trim(); };
@@ -490,17 +493,39 @@
     }
   };
 
+  // 엑셀 열 이름: 예전 양식(강의명·교수진…)과 강좌 목록 양식(강좌명·강사·SMMOOC 주소…) 모두 지원
+  var NEW_FORMAT_SITE_COLUMNS = [
+    { platform:'SMMOOC',  col:'SMMOOC 주소' },
+    { platform:'YouTube', col:'YouTube 주소' },
+    { platform:'SWUNIV',  col:'AI·SW 중심대학협의회 온라인 강좌 주소' }
+  ];
+  function rowVal(row, names){
+    for(var i=0;i<names.length;i++){
+      var v = row[names[i]];
+      if(v !== undefined && v !== null && String(v).trim() !== '') return v;
+    }
+    return '';
+  }
+  function splitList(v){
+    var str = String(v||'');
+    var parts = str.indexOf('\n') !== -1 ? str.split(/\r?\n/) : str.split(',');
+    return parts.map(function(s){ return s.trim(); }).filter(Boolean);
+  }
   function parseExcelRowToCourse(row){
-    var title = String(row['강의명']||'').trim();
+    var title = String(rowVal(row, ['강의명','강좌명'])).trim();
     if(!title) return null;
-    var instructors = String(row['교수진']||'').split(',').map(function(s){ return s.trim(); }).filter(Boolean);
-    var topics = String(row['강의내용']||'').split(',').map(function(s){ return s.trim(); }).filter(Boolean);
+    var instructors = String(rowVal(row, ['교수진','강사'])).split(',').map(function(s){ return s.trim(); }).filter(Boolean);
+    var topics = splitList(rowVal(row, ['강의내용','강의 목차']));
     var sites = [];
     for(var i=1;i<=5;i++){
       var plat = String(row['사이트'+i+'_플랫폼명']||'').trim();
       var url = String(row['사이트'+i+'_URL']||'').trim();
       if(plat || url) sites.push({ platform: plat, url: url });
     }
+    NEW_FORMAT_SITE_COLUMNS.forEach(function(sc){
+      var u = String(row[sc.col]||'').trim();
+      if(u) sites.push({ platform: sc.platform, url: u });
+    });
     var regRaw = row['등록일'];
     var registeredAt = '';
     var pad2 = function(n){ return String(n).padStart(2,'0'); };
@@ -518,7 +543,7 @@
     var data = {
       title: title,
       category: String(row['카테고리']||'').trim(),
-      description: String(row['강의소개']||'').trim(),
+      description: String(rowVal(row, ['강의소개','강좌 소개'])).trim(),
       instructors: instructors,
       topics: topics,
       sites: sites,
@@ -526,7 +551,95 @@
       createdAt: Date.now()
     };
     data.order = courseOrderValue(data);
+    var lessons = parseInt(rowVal(row, ['차시 수']), 10);
+    if(!isNaN(lessons)) data.lessonCount = lessons;
+    var docId = String(rowVal(row, ['문서 ID','문서ID'])).trim();
+    if(docId && /^[A-Za-z0-9_-]{1,100}$/.test(docId)) data._id = docId;
     return data;
+  }
+
+  // ---------- 2026-12 강좌 목록 일괄 교체 (관리자가 처음 접속할 때 한 번 확인) ----------
+  // 강좌 목록 - 수정본 2026-12-15 (오타 수정).xlsx 의 16개 강좌. 모든 강좌에 lessonCount가 있으면 이미 적용된 것으로 봅니다.
+  var PENDING_RESET = {
+    wipeViews: false,
+    rows: [{"강좌명":"창업특강 Lean Startup","카테고리":"산학·창업","등록일":"2025-11-21","강사":"박신후 교수","강좌 소개":"린 스타트업(Lean Startup) 방법론을 바탕으로 사업 아이디어를 구체화하고 체계적으로 검증·정리할 수 있는 '비즈니스 모델 캔버스(Business Model Canvas)' 작성법을 다루는 강좌이다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/692002aa7d5657107b0b2432","YouTube 주소":"https://www.youtube.com/watch?v=BSf69R6lWes&list=PLb4u8DSDYHWU4ddjGifKh8PqJaZNtclpR","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MTI6IkxlYW4gU3RhcnR1cCI7fQ%3D%3D&bmode=view&idx=168740335&t=board","차시 수":4,"강의 목차":"Lean startup_1\nLean startup_2\nLean startup_3\nLean startup_4","문서 ID":"dgDpCHTHzAAXGnQt6mry"},{"강좌명":"인공지능 입문","카테고리":"AI·SW 리터러시","등록일":"2025-11-12","강사":"박성준 교수","강좌 소개":"인공지능 기본개념, 머신러닝과 딥러닝 입문으로 구성되어 있다. 일반교양 수업으로 신입생 교육을 위한 강좌이다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/69142fd55a8a54bce3034fa2","YouTube 주소":"https://www.youtube.com/playlist?list=PLVRhsx1MB5wA","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MTk6IuyduOqzteyngOuKpSDsnoXrrLgiO30%3D&bmode=view&idx=168573308&t=board","차시 수":3,"강의 목차":"1. 인공지능 개론\n2.머신러닝 입문\n3.딥러닝 입문","문서 ID":"ElnFqlQXfiZ3THcGGPAv"},{"강좌명":"데이터분석 기본","카테고리":"빅데이터 활용","등록일":"2025-11-12","강사":"심우혁 교수, 신연순 교수","강좌 소개":"데이터분석 기초 강좌를 이어서 데이터전처리, 데이터수집, 시각화에 관련해서 이론과 실습으로 관련 라이브러리 사용과 응용을 학습한다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/691413af2822928adc09e2e4","YouTube 주소":"https://www.youtube.com/playlist?list=PLb4u8DSDYHWXzcuuokh6m4sGceFaVrPcD","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MjI6IuuNsOydtO2EsOu2hOyEnSDquLDrs7giO30%3D&bmode=view&idx=168573286&t=board","차시 수":8,"강의 목차":"1.데이터전처리-결측치\n2.데이터전처리-이상치\n3.데이터수집-웹데이터\n4.데이터수집-API이용\n5.데이터시각화-MatplotLib\n6.데이터시각화-Seaborn\n7.데이터시각화-WordCloud\n8.데이터시각화-WordCloud응용","문서 ID":"yFMYyVM04KLACI7NrRqL"},{"강좌명":"생성형AI영상제작기초","카테고리":"AI 활용","등록일":"2025-10-28","강사":"심우혁 교수, 오연재 교수","강좌 소개":"생성형 AI와 촬영에 대한 기본 개념과 생성형 AI를 활용하여 시나리오, 이미지, 영상을 제작하고 편집으로 완성하는 실습을 포함한 강좌이다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/69007235f9a837c3170ae30e","YouTube 주소":"https://www.youtube.com/playlist?list=PLb4u8DSDYHWWXMfvv9SbQaUaVMH7RBJIL","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MTE6IuyDneyEse2YlUFJIjt9&bmode=view&idx=168545112&t=board","차시 수":8,"강의 목차":"1강 생성형 AI의 이해\n2강 영상촬영 방법과 영상제작의 이해\n3강 생성형 인공지능 다양한 버전\n4강 생성형 AI 윤리적 문제\n5강 생성형 AI를 이용한 시나리오 제작\n6강 생성형 AI를 이용한 이미지 제작\n7강 생성형 AI를 이용한 오디오 제작\n8강 캡컷을 이용한 영상제작","문서 ID":"oDZDbkWnCkVBpS4WZE0H"},{"강좌명":"인공지능의 이해","카테고리":"AI·SW 리터러시","등록일":"2025-07-18","강사":"최강희 교수, 주영민 대표","강좌 소개":"인공지능에 대한 개념, 머신러닝의 지도/비지도 학습, 딥러닝, 생성형AI까지 전반적인 인공지능의 기본개념을 설명한다. IT전공자 기초강좌이다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/673d7da46e8213757e0cd1ad","YouTube 주소":"https://www.youtube.com/playlist?list=PLb4u8DSDYHWUgdwXziYmRCx1yaQkxQkMM","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MjI6IuyduOqzteyngOuKpeydmCDsnbTtlbQiO30%3D&bmode=view&idx=132830980&t=board","차시 수":5,"강의 목차":"1.인공지능 개요\n2.지도학습\n3.비지도학습\n4.딥러닝\n5.생성형AI","문서 ID":"9K75lVip5ZVBu4eoCu7U"},{"강좌명":"Digital Factory","카테고리":"AI·SW 리터러시","등록일":"2024-12-12","강사":"심우혁 교수","강좌 소개":"IT 신기술에 대한 개념을 쉽게 설명한다. 영상길이가 3분 내외로 간단하게 신기술에 대해 설명해준다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/675a8a409f7ba6857009bb8a","YouTube 주소":"https://www.youtube.com/playlist?list=PLb4u8DSDYHWWJfgVFPo6NVH2nmwDsFQsl","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6NzoiZGlnaXRhbCI7fQ%3D%3D&bmode=view&idx=169353490&t=board","차시 수":7,"강의 목차":"1.인공지능 시대의 윤리(2025)\n2.대화형AI(2025)\n3.생성형AI활용(2025)\n4.클라우드컴퓨팅(2024)\n5.인공지능(2024)\n6.메타버스(2024)\n7.NFT(2024)","문서 ID":"PkdYHSD7JwEC5CbVwKEe"},{"강좌명":"데이터분석 기초","카테고리":"빅데이터 활용","등록일":"2024-12-02","강사":"심우혁 교수, 신연순 교수","강좌 소개":"데이터분석 기초 강좌로 파이썬 기본강좌와 대표적인 라이브러리인 Numpy와 Pandas 사용법을 배운다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/674d5663ccfe53f4f707fc69","YouTube 주소":"https://www.youtube.com/playlist?list=PLb4u8DSDYHWUFzrkmXdQWSAkHEhVfGjgp","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MjI6IuuNsOydtO2EsOu2hOyEnSDquLDstIgiO30%3D&bmode=view&idx=131044716&t=board","차시 수":9,"강의 목차":"1.강의소개\n2.조건문\n3.반복문\n4.함수\n5.터틀그래픽\n6.Numpy1\n7.Numpy2\n8.Pandas1\n9.Pandas2","문서 ID":"Q29ehjyRWFGwZuOYkDec"},{"강좌명":"프로그래밍을 위한 컴퓨팅적 사고","카테고리":"코딩·개발 기술","등록일":"2024-11-20","강사":"심우혁 교수, 박호연 교수","강좌 소개":"파이썬 프로그래밍 수업으로 한학기 온라인 강좌이다. 파이썬에 대해서 일반인 대상으로 전반적으로 실습과정까지 포함해서 배울 수 있다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/673d81ee6e8213757e0cd219","차시 수":13,"강의 목차":"1주차 강의소개와 파이썬 설치\n2주차 데이터 타입\n3주차 상수변수\n4주차 다양한 연산자1\n5주차 다양한 연산자2\n6주차 조건문\n7주차 리스트\n9주차 반복문1\n10주차 반복문2\n11주차 함수1\n12주차 함수2\n13주차 터틀그래픽\n14주차 프컴사100","문서 ID":"MkMqFucjYnLoHORjZtrW"},{"강좌명":"R과 파이썬 통계","카테고리":"AI 활용","등록일":"2024-11-20","강사":"노운정 교수, 이상환 교수","강좌 소개":"통계학의 핵심 이론을 오픈소스 데이터 분석 도구인 R과 파이썬(Python)을 통해 직접 구현하고 검증하는 실습 중심의 기초 통계 교육과정","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/673d83151d4c5a536907ac4f","YouTube 주소":"https://www.youtube.com/watch?v=-mPKaY51N-c&list=PLb4u8DSDYHWXuUsK2F161my1zj6hAo5Wd","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MTQ6IlLqs7wg7YyM7J207I2sIjt9&bmode=view&idx=161524088&t=board","차시 수":6,"강의 목차":"1.R기초\n2.R통계\n3.R분포\n4.R추정\n5.R검정\n6.Python회귀분석","문서 ID":"lhEf0f1xYKtSWrMuT5Lx"},{"강좌명":"컴퓨팅사고","카테고리":"AI·SW 리터러시","등록일":"2023-11-30","강사":"심우혁 교수","강좌 소개":"컴퓨팅사고를 위한 문제해결방법과 다양한 알고리즘을 배우는 강좌이다. 컴퓨팅사고를 함양하기 위한 일반 교양강좌이다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/65682ac805c55c63ee1d6254","YouTube 주소":"https://www.youtube.com/playlist?list=PLb4u8DSDYHWUIOGKbkVpc_IJB_Z5AsTbM","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MTU6Iuy7tO2TqO2MheyCrOqzoCI7fQ%3D%3D&bmode=view&idx=17068186&t=board","차시 수":8,"강의 목차":"1.컴퓨팅사고란 무엇인가?\n2.컴퓨터 기초\n3.분해\n4.패턴 이해\n5.추상화\n6.알고리즘I\n7.알고리즘II\n8.알고리즘III","문서 ID":"BT3Yzqd5JA3ln919vfcD"},{"강좌명":"터틀그래픽을 활용한 파이썬 기초","카테고리":"코딩·개발 기술","등록일":"2022-12-20","강사":"김민수 교수","강좌 소개":"파이썬 기초강좌로 터틀그래픽 라이브러리 사용에 대한 교육으로 메서드 사용방법, 기본도형 만들기, 제어문, 애니메이션 등을 배울 수 있다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/63a10b1c392a1b77cc5c25d5","YouTube 주소":"https://www.youtube.com/playlist?list=PLb4u8DSDYHWV_V0H6fSUT8IZTFLDsjbmE","차시 수":5,"강의 목차":"1강_터틀그래픽\n2강_터틀그래픽 메서드\n3강_터틀그래픽 활용_기본도형\n4강_터틀그래픽 활용_제어문\n5강_터틀그래픽 활용_애니메이션","문서 ID":"0FOgplG3ayp3HWvLDipJ"},{"강좌명":"생성형 AI를 활용한 동영상 제작","카테고리":"AI 활용","등록일":46356,"강사":"심우혁 교수, 오연재 교수, 김민경 교수","강좌 소개":"생성형 AI에 대한 이해, 프롬프트 엔지니어링, LLM 멀티모달 콘텐츠에 대해서 배우고, AI를 활용한 콘텐츠 제작 방법과 가짜 뉴스 구분에 대해서 배운다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/6aeaccbfcc3f3474480b50af","YouTube 주소":"https://www.youtube.com/playlist?list=PLXDu9BhUu5OI","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MTI6IuyDneyEse2YlSBBSSI7fQ%3D%3D&bmode=view&idx=176168680&t=board","차시 수":7,"강의 목차":"1.생성형 AI의 이해\n2.생성형 AI 엔지니어링\n3.LLM 멀티모달 콘텐츠\n4.동영상 제작 가이드(구글플로우 활용)\n5.동영상 제작 가이드(KLING 활용)\n6.우리는 왜 가짜 뉴스에 속는가?\n7.가짜 뉴스 시대에 살아남는 방법"},{"강좌명":"생성형 AI 저작을 위한 두 가지 방식","카테고리":"AI 활용","등록일":46356,"강사":"심우혁 교수, 이성현 교수","강좌 소개":"AI를 활용하여 시나리오, 이미지, 영상을 제작하는 방법을 배운다. 그리고 에이전트를 구성하여 나의 업무에 대해 적용하고 자동 운용하는 방법을 배운다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/6aeacbe861c7999e7b0025ca","YouTube 주소":"https://www.youtube.com/playlist?list=PLGdXoPkl0q_0","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MTI6IuyDneyEse2YlSBBSSI7fQ%3D%3D&bmode=view&idx=176152182&t=board","차시 수":7,"강의 목차":"1.도입 및 방식\n2.시나리오 제작\n3.영상 제작\n4.영상 편집\n5.에이전트 구성\n6.무료와 유료 모델의 차이\n7.나의 업무에 적용"},{"강좌명":"AI를 활용한 모바일 앱 개발-플러터편","카테고리":"AI 활용","등록일":46356,"강사":"이승현 교수, 유재명 교수, 유기형 교수","강좌 소개":"SW 개발에 필요한 인터페이스 설계부터 화면 구성, 기본·고급 위젯 활용까지 단계별로 학습하고, 데이터 타입 및 화면 전환 등 사용자 중심의 UI를 구현하는 방법을 다룬다. 또한 네트워크 프로그래밍, 비동기 프로그래밍, 앱 상태 관리 등을 학습하여 실제 프로젝트에 적용할 수 있는 실무 역량을 키운다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/6aeacc7f7293a47eb70d2449","YouTube 주소":"https://www.youtube.com/playlist?list=PLH_38pDZhuyI","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6MTU6IkFJ66W8IO2ZnOyaqe2VnCI7fQ%3D%3D&bmode=view&idx=176167433&t=board","차시 수":13,"강의 목차":"1.플러터 소개 및 외부 패키지 활용\n2.다트 이해하기\n3.데이터 타입 및 안전성 함수와 실행 흐름\n4.클래스(Class) 및 상속 이해하기\n5.인터페이스 설계\n6.화면 구성 이해하기\n7.기본 위젯 활용하기\n8.사용자 정의 위젯 설계하기\n9.목록 구성 및 디자인 설계\n10.화면 전환 이해 및 설계\n11.네트워크 프로그래밍\n12.비동기 프로그래밍\n13.앱 상태 관리"},{"강좌명":"블록체인 기초 이해","카테고리":"코딩·개발 기술","등록일":46356,"강사":"공용택 교수","강좌 소개":"블록체인의 이해, 주요 활용, 블록연결, 채굴 등의 기술을 배우고, 데모를 통해 기술을 익히도록 한다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/6b11062133daca9d720efbef","YouTube 주소":"https://www.youtube.com/playlist?list=PLI2uSv-HOIIc","차시 수":3,"강의 목차":"1.소개\n2.기술\n3.데모"},{"강좌명":"빅데이터 분석 리포트 - 증권편","카테고리":"빅데이터 활용","등록일":46356,"강사":"심우혁 교수, 신연순 교수, 박호연 교수","강좌 소개":"증권관련 빅데이터 수집과 관련 라이브러리를 활용하여 증권관련 정보를 분석하고 차트를 작성한다. 그리고 Claude AI를 통해 노션과 Github을 연동하고 이를 통해 증권 매매일기와 일지를 작성한다.","SMMOOC 주소":"https://mooc.sookmyung.ac.kr/oer/course/6af54880198ea2c513039835","YouTube 주소":"https://www.youtube.com/playlist?list=PLfTqPRDQ3TVE","AI·SW 중심대학협의회 온라인 강좌 주소":"https://www.swuniv.kr/45/?q=YToyOntzOjEyOiJrZXl3b3JkX3R5cGUiO3M6MzoiYWxsIjtzOjc6ImtleXdvcmQiO3M6Mjk6Iuu5heuNsOydtO2EsCDrtoTshJ0g66as7Y%2Bs7Yq4Ijt9&bmode=view&idx=176172398&t=board","차시 수":7,"강의 목차":"1.AI와 대화하는 데이터분석\n2.DART FSS 연계\n3.DART FSS 전환\n4.지수와 ETF\n5.업종 비교\n6.My Trading Log - Notion\n7.My Trading Log - Github"}]
+  };
+  function maybeRunPendingReset(){
+    if(!PENDING_RESET || state.resetRunning) return;
+    var tryRun = function(){
+      if(!state.coursesLoaded){ setTimeout(tryRun, 300); return; }
+      var applied = state.courses.length === PENDING_RESET.rows.length
+        && state.courses.every(function(c){ return typeof c.lessonCount === 'number'; });
+      if(applied) return;
+      try{ if(sessionStorage.getItem('pendingResetDeclined')) return; }catch(e){}
+      var courses = PENDING_RESET.rows.map(parseExcelRowToCourse).filter(Boolean);
+      var msg = '새 강좌 목록('+courses.length+'개)으로 교체합니다.\n\n'
+        + '· 모든 강좌의 문의·후기 삭제\n· 새 목록에 없는 강좌 삭제\n· 기존 강좌는 같은 문서 ID로 덮어써 공유 링크·QR 유지\n'
+        + (PENDING_RESET.wipeViews ? '· edulog 월별 조회수도 모두 삭제\n' : '· edulog 월별 조회수는 유지\n')
+        + '\n되돌릴 수 없습니다. 지금 진행할까요?';
+      if(!confirm(msg)){ try{ sessionStorage.setItem('pendingResetDeclined','1'); }catch(e){} return; }
+      state.resetRunning = true;
+      state.modal = 'course-import';
+      resetAndImport(courses, PENDING_RESET.wipeViews).then(function(){ state.resetRunning = false; });
+    };
+    tryRun();
+  }
+
+  // ---------- 초기화 후 다시 등록 ----------
+  // 모든 강좌의 문의(posts)·후기(reviews)를 지우고, 새 목록에 없는 강좌는 삭제,
+  // 새 목록의 강좌는 (문서 ID가 있으면 그 ID 그대로) 새로 씁니다.
+  // wipeViews가 true면 edulog의 월별 조회수(monthlyViews)도 지웁니다.
+  function deleteCollection(path){
+    return db.collection(path).get().then(function(snap){
+      var docs = snap.docs, chunks = [];
+      for(var i=0;i<docs.length;i+=400) chunks.push(docs.slice(i, i+400));
+      return chunks.reduce(function(p, chunk){
+        return p.then(function(){
+          var b = db.batch();
+          chunk.forEach(function(d){ b.delete(d.ref); });
+          return b.commit();
+        });
+      }, Promise.resolve()).then(function(){ return docs.length; });
+    });
+  }
+  function resetAndImport(courses, wipeViews){
+    var keepIds = {};
+    courses.forEach(function(c){ if(c._id) keepIds[c._id] = true; });
+    var stats = { posts:0, reviews:0, views:0, removed:0, written:0, failed:0 };
+    var step = function(msg){ state.importStatus = msg; render(); };
+    step('기존 데이터 확인 중…');
+    return db.collection('courses').get().then(function(snap){
+      var existing = snap.docs;
+      return existing.reduce(function(p, d, idx){
+        return p.then(function(){
+          step('기존 강좌 정리 중… ('+(idx+1)+'/'+existing.length+')');
+          var base = 'courses/'+d.id+'/';
+          var removing = !keepIds[d.id];
+          return deleteCollection(base+'posts').then(function(n){ stats.posts += n; })
+            .then(function(){ return deleteCollection(base+'reviews'); }).then(function(n){ stats.reviews += n; })
+            .then(function(){ return wipeViews ? deleteCollection(base+'monthlyViews') : 0; }).then(function(n){ stats.views += n; })
+            .then(function(){ if(removing) return d.ref.delete().then(function(){ stats.removed++; }); });
+        });
+      }, Promise.resolve());
+    }).then(function(){
+      return courses.reduce(function(p, c, idx){
+        return p.then(function(){
+          step('새 강좌 등록 중… ('+(idx+1)+'/'+courses.length+')');
+          var data = Object.assign({}, c);
+          var id = data._id; delete data._id;
+          var ref = id ? db.doc('courses/'+id) : db.collection('courses').doc();
+          return ref.set(data).then(function(){ stats.written++; })
+            .catch(function(err){ console.error('write failed', c.title, err); stats.failed++; });
+        });
+      }, Promise.resolve());
+    }).then(function(){
+      step('완료: 강좌 '+stats.written+'개 등록'+(stats.failed?', '+stats.failed+'개 실패':'')
+        +' · 삭제된 강좌 '+stats.removed+'개, 문의 '+stats.posts+'건, 후기 '+stats.reviews+'건'
+        +(wipeViews ? ', 조회수 '+stats.views+'건' : ' (edulog 조회수는 유지)'));
+    }).catch(function(err){
+      console.error('reset failed', err);
+      step('초기화 중 오류가 발생했습니다: '+(err && err.message ? err.message : err)+' — 관리자 로그인과 Firestore 보안 규칙(강좌 삭제 권한)을 확인해주세요. 다시 실행하면 이어서 정리합니다.');
+    });
   }
 
   window.onExcelFileChosen = function(input){
@@ -559,6 +672,17 @@
         render();
         return;
       }
+      if(state.importReset){
+        var wipeViews = !!state.importResetViews;
+        var newCount = courses.filter(function(c){ return !c._id; }).length;
+        var msg = '기존 강좌의 문의·후기를 모두 지우고, 새 목록에 없는 강좌는 삭제한 뒤 '+courses.length+'개 강좌(새 강좌 '+newCount+'개)를 다시 등록합니다.'
+          + (wipeViews ? '\n\nedulog 월별 조회수도 모두 삭제됩니다.' : '\n\nedulog 월별 조회수는 유지됩니다.')
+          + '\n\n되돌릴 수 없습니다. 진행할까요?';
+        if(!confirm(msg)){ state.importStatus = '취소했습니다.'; render(); input.value = ''; return; }
+        resetAndImport(courses, wipeViews);
+        return;
+      }
+      courses.forEach(function(c){ delete c._id; });
       var total = courses.length, done = 0, failed = 0;
       state.importStatus = '0/'+total+'개 등록 중…';
       render();
@@ -883,7 +1007,9 @@
     if(state.modal === 'course-import'){
       return '<div class="overlay" onclick="if(event.target===this) closeModal()"><div class="modal">'
         + '<h3>엑셀로 강좌 일괄등록</h3>'
-        + '<div class="hint">첫 행을 아래 열 이름으로 맞춰 작성해주세요 (강의명만 필수):<br><span class="mono">강의명, 교수진, 카테고리, 강의소개, 강의내용, 등록일, 사이트1_플랫폼명, 사이트1_URL … 사이트5_플랫폼명, 사이트5_URL</span><br>· 교수진/강의내용은 쉼표(,)로 여러 개 입력<br>· 사이트는 최대 5개까지, 플랫폼명은 KOCW / SMMOOC / YouTube 중 입력</div>'
+        + '<div class="hint">첫 행을 아래 열 이름으로 맞춰 작성해주세요 (강의명만 필수):<br><span class="mono">강의명, 교수진, 카테고리, 강의소개, 강의내용, 등록일, 사이트1_플랫폼명, 사이트1_URL … 사이트5_플랫폼명, 사이트5_URL</span><br>· 교수진/강의내용은 쉼표(,)로 여러 개 입력<br>· 사이트는 최대 5개까지, 플랫폼명은 SMMOOC / YouTube / SWUNIV / KOCW 중 입력<br><br>또는 <b>강좌 목록 양식</b>(강좌명, 카테고리, 등록일, 강사, 강좌 소개, SMMOOC 주소, YouTube 주소, AI·SW 중심대학협의회 온라인 강좌 주소, 차시 수, 강의 목차, 문서 ID)도 그대로 올릴 수 있습니다. 강의 목차는 줄바꿈으로 구분합니다.</div>'
+        + '<label class="hint" style="display:flex; gap:6px; align-items:flex-start;"><input type="checkbox" id="excel-reset-mode"'+(state.importReset?' checked':'')+' onchange="setImportReset(this.checked)"><span><b>초기화 후 다시 등록</b>: 모든 문의·후기를 지우고, 이 파일에 없는 강좌는 삭제합니다. 문서 ID가 있는 강좌는 같은 ID로 덮어써서 공유 링크·QR이 유지됩니다.</span></label>'
+        + '<label id="excel-reset-views-row" class="hint" style="display:'+(state.importReset?'flex':'none')+'; gap:6px; align-items:flex-start; margin-left:22px;"><input type="checkbox" id="excel-reset-views"'+(state.importResetViews?' checked':'')+' onchange="setImportResetViews(this.checked)"><span>edulog 월별 조회수도 모두 삭제</span></label>'
         + '<input id="excel-file-input" type="file" accept=".xlsx,.xls" onchange="onExcelFileChosen(this)">'
         + (state.importStatus ? '<div class="hint" style="color:var(--primary-soft-ink); font-weight:600;">'+esc(state.importStatus)+'</div>' : '')
         + '<div class="modal-actions"><button class="btn-ghost" onclick="closeModal()">닫기</button></div>'
