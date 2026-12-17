@@ -508,7 +508,7 @@
         h += '<span style="color:var(--warn)" title="'+esc(y.replyError)+'">YouTube 답글 실패</span>';
         h += '<button class="edit-icon-btn" onclick="retryYtReply(\''+p.id+'\')">다시 시도</button>';
       } else {
-        h += '<span>'+(y.deleteCommentId ? '예전 답글 삭제 후 다시 게시 대기(매시)' : 'YouTube 답글 게시 대기(매시)')+'</span>';
+        h += '<span>'+(y.deleteCommentId ? '예전 답글 삭제 후 다시 게시 대기(15분마다)' : 'YouTube 답글 게시 대기(15분마다)')+'</span>';
       }
       h += '<button class="edit-icon-btn" onclick="copyYtReply(\''+p.id+'\', this)">답글 문구 복사</button>';
     }
@@ -534,7 +534,7 @@
       h += '<div class="reply-form">';
       var draft = state.replyDraft[p.id]!=null ? state.replyDraft[p.id] : defaultAnswer(p);
       h += '<textarea id="reply-'+p.id+'" placeholder="답변을 입력하세요" oninput="setReplyDraft(\''+p.id+'\', this.value)">'+esc(draft)+'</textarea>';
-      if(p.source === 'youtube') h += '<div class="hint">등록하면 소통관에 기록되고, 1시간 안에 관리자 계정으로 YouTube 댓글에 같은 내용의 답글이 달립니다.</div>';
+      if(p.source === 'youtube') h += '<div class="hint">등록하면 소통관에 기록되고, 관리자 계정으로 YouTube 댓글에 같은 내용의 답글이 바로 달립니다. (처음 한 번은 구글 권한 허용 창이 뜹니다)</div>';
       h += '<button class="reply-btn" onclick="submitReply(\''+p.id+'\')">답변 등록</button>';
       h += '</div>';
     } else if(!opts.noWait){
@@ -597,12 +597,12 @@
     return h;
   }
 
-  // 예전 YouTube 답글을 지우고 지금 답변으로 다시 올리도록 표시 (매시 7분 자동 실행에서 처리)
+  // 예전 YouTube 답글을 지우고 지금 답변으로 다시 올리도록 표시 (edulog 자동 실행에서 처리)
   window.repostYtReply = function(postId){
     if(!state.isAdmin || !state.courseId) return;
     var p = state.posts.find(function(x){ return x.id === postId; });
     if(!p || !p.youtube || !p.youtube.replyCommentId) return;
-    if(!confirm('YouTube에 올라간 예전 답글을 지우고, 지금 답변으로 다시 올릴까요? (매시 7분에 처리됩니다)')) return;
+    if(!confirm('YouTube에 올라간 예전 답글을 지우고, 지금 답변으로 다시 올릴까요? (15분 안에 자동으로 처리됩니다)')) return;
     db.doc('courses/'+state.courseId+'/posts/'+postId).set({ youtube: {
       deleteCommentId: p.youtube.replyCommentId, replyCommentId: null, ownerReplied: false, replyError: null
     } }, { merge: true }).catch(function(e){ console.error(e); alert('처리 중 문제가 발생했습니다.'); });
@@ -916,14 +916,66 @@
 
   window.setReplyDraft = function(id, v){ state.replyDraft[id] = v; };
 
+  // ---------- 답변을 YouTube 답글로 바로 올리기 ----------
+  // 관리자 구글 계정(smwu.swc@gmail.com)에 YouTube 댓글 권한을 한 번 받아 브라우저에서 바로 답글을 답니다.
+  // 권한을 거절하거나 실패하면 답변만 저장되고, edulog의 자동 실행(15분마다)이 대신 올립니다.
+  var YT_SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
+  var ytToken = null, ytTokenExp = 0;
+  function getYtToken(){
+    if(ytToken && Date.now() < ytTokenExp) return Promise.resolve(ytToken);
+    var provider = new window.firebase.auth.GoogleAuthProvider();
+    provider.addScope(YT_SCOPE);
+    if(state.user && state.user.email) provider.setCustomParameters({ login_hint: state.user.email });
+    var u = auth.currentUser;
+    var p = u && u.reauthenticateWithPopup ? u.reauthenticateWithPopup(provider) : auth.signInWithPopup(provider);
+    return p.then(function(r){
+      var t = r && r.credential && r.credential.accessToken;
+      if(!t) throw new Error('no token');
+      ytToken = t; ytTokenExp = Date.now() + 50*60*1000;
+      return t;
+    });
+  }
+  function ytInsertReply(token, parentId, text){
+    return fetch('https://www.googleapis.com/youtube/v3/comments?part=snippet', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ snippet: { parentId: parentId, textOriginal: text } })
+    }).then(function(res){
+      return res.json().catch(function(){ return {}; }).then(function(j){
+        if(!res.ok){ if(res.status === 401){ ytToken = null; } throw new Error((j.error && j.error.message) || ('HTTP '+res.status)); }
+        return j;
+      });
+    });
+  }
+
   window.submitReply = function(postId){
     var el = document.getElementById('reply-'+postId);
     var v = (state.replyDraft[postId]!=null ? state.replyDraft[postId] : (el ? el.value : '')).trim();
     if(!v) return;
-    db.doc('courses/'+state.courseId+'/posts/'+postId).update({
-      answer: v, answeredAt: Date.now()
-    }).then(function(){
-      delete state.replyDraft[postId];
+    var ref = db.doc('courses/'+state.courseId+'/posts/'+postId);
+    var p = state.posts.find(function(x){ return x.id === postId; });
+    var yt = p && p.source === 'youtube' && p.youtube && p.youtube.commentId && !p.youtube.replyCommentId && !p.youtube.ownerReplied;
+    if(!yt){
+      ref.update({ answer: v, answeredAt: Date.now() }).then(function(){
+        delete state.replyDraft[postId];
+      }).catch(function(e){ console.error(e); alert('답변 등록 중 문제가 발생했습니다.'); });
+      return;
+    }
+    // 클릭 직후에 권한 창을 띄워야 팝업이 막히지 않습니다.
+    var tokenP = getYtToken().catch(function(e){ console.warn('YouTube 권한 없음', e); return null; });
+    tokenP.then(function(token){
+      // 자동 실행과 겹쳐 두 번 올라가지 않도록 올리는 중 표시
+      return ref.set({ answer: v, answeredAt: Date.now(), youtube: { postingAt: token ? Date.now() : null } }, { merge: true }).then(function(){
+        delete state.replyDraft[postId];
+        if(!token) return;
+        return ytInsertReply(token, p.youtube.commentId, v).then(function(r){
+          return ref.set({ youtube: { replyCommentId: r.id, replyPostedAt: Date.now(), ownerReplied: true, postingAt: null, replyError: null } }, { merge: true });
+        }, function(e){
+          console.error(e);
+          alert('답변은 저장했지만 YouTube 답글은 바로 올리지 못했습니다. 15분 안에 자동으로 다시 시도합니다.\n(' + e.message + ')');
+          return ref.set({ youtube: { postingAt: null } }, { merge: true });
+        });
+      });
     }).catch(function(e){ console.error(e); alert('답변 등록 중 문제가 발생했습니다.'); });
   };
 
