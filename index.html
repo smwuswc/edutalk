@@ -500,6 +500,7 @@
     if(p.classifyReason && !p.typeSetBy) h += '<span title="자동 분류 근거">자동: '+esc(p.classifyReason)+'</span>';
     if(y.replyCommentId){
       h += '<span>✓ YouTube에 답글 게시됨</span>';
+      h += '<button class="edit-icon-btn" title="YouTube에서 보류되거나 내용을 고친 경우" onclick="repostYtReply(\''+p.id+'\')">YouTube에 다시 올리기</button>';
     } else if(y.ownerReplied){
       h += '<span>✓ YouTube에 답글 있음</span>';
     } else if(p.answer){
@@ -507,7 +508,7 @@
         h += '<span style="color:var(--warn)" title="'+esc(y.replyError)+'">YouTube 답글 실패</span>';
         h += '<button class="edit-icon-btn" onclick="retryYtReply(\''+p.id+'\')">다시 시도</button>';
       } else {
-        h += '<span>YouTube 답글 게시 대기(매시)</span>';
+        h += '<span>'+(y.deleteCommentId ? '예전 답글 삭제 후 다시 게시 대기(매시)' : 'YouTube 답글 게시 대기(매시)')+'</span>';
       }
       h += '<button class="edit-icon-btn" onclick="copyYtReply(\''+p.id+'\', this)">답글 문구 복사</button>';
     }
@@ -595,6 +596,17 @@
     h += '</div></div>';
     return h;
   }
+
+  // 예전 YouTube 답글을 지우고 지금 답변으로 다시 올리도록 표시 (매시 7분 자동 실행에서 처리)
+  window.repostYtReply = function(postId){
+    if(!state.isAdmin || !state.courseId) return;
+    var p = state.posts.find(function(x){ return x.id === postId; });
+    if(!p || !p.youtube || !p.youtube.replyCommentId) return;
+    if(!confirm('YouTube에 올라간 예전 답글을 지우고, 지금 답변으로 다시 올릴까요? (매시 7분에 처리됩니다)')) return;
+    db.doc('courses/'+state.courseId+'/posts/'+postId).set({ youtube: {
+      deleteCommentId: p.youtube.replyCommentId, replyCommentId: null, ownerReplied: false, replyError: null
+    } }, { merge: true }).catch(function(e){ console.error(e); alert('처리 중 문제가 발생했습니다.'); });
+  };
 
   window.retryYtReply = function(postId){
     if(!state.isAdmin || !state.courseId) return;
